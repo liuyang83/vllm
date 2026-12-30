@@ -166,7 +166,9 @@ def test_base_router_capture_pre_eplb_mapping(eplb_enabled):
     def capture_fn(ids):
         captured.append(ids.clone())
 
+    routes = []
     router.set_capture_fn(capture_fn)
+    router.trace_fn = lambda ids, weights: routes.append((ids.clone(), weights.clone()))
     topk_weights, topk_ids = router.select_experts(
         hidden_states=torch.empty(1),
         router_logits=torch.empty(1),
@@ -175,6 +177,9 @@ def test_base_router_capture_pre_eplb_mapping(eplb_enabled):
     assert topk_weights.shape == topk_ids.shape
     assert len(captured) == 1
     assert torch.equal(captured[0], torch.tensor([[1, 2], [3, 4]]))
+    assert len(routes) == 1
+    assert torch.equal(routes[0][0], captured[0])
+    assert torch.equal(routes[0][1], topk_weights)
     assert torch.equal(topk_ids, torch.tensor([[11, 12], [13, 14]]))
 
 
