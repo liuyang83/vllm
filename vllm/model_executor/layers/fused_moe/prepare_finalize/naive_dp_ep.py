@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Generator
 from contextlib import contextmanager
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -23,6 +24,9 @@ from vllm.v1.worker.ubatching import (
     dbo_switch_to_compute_sync,
     dbo_yield_and_switch_from_compute_to_comm,
 )
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.spec_pruning import SpecPruner
 
 
 def _quantize_and_setup_dispatch(
@@ -107,6 +111,7 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         # hidden_states and writes the gathered result back to the context so
         # experts can use the per-rank-local mapping.
         self._lora_context = None
+        self.spec_pruner: SpecPruner | None = None
 
     def set_lora_context(self, ctx) -> None:
         self._lora_context = ctx
@@ -224,6 +229,13 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
                 extra_tensors = []
             extra_tensors.append(local_token_lora_mapping)
 
+        pruner = self.spec_pruner
+        usage = pruner.local_usage(a1) if pruner is not None else None
+        if usage is not None:
+            if extra_tensors is None:
+                extra_tensors = []
+            extra_tensors.append(usage)
+
         with self._comm_region():
             res = get_ep_group().dispatch(
                 a1q,
@@ -241,6 +253,9 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             assert len(res) == 4
             a1q, topk_weights, topk_ids, gathered_extras = res
             gathered_extras = list(gathered_extras)
+            if usage is not None:
+                assert pruner is not None
+                pruner.global_usage = gathered_extras.pop()
             if local_token_lora_mapping is not None:
                 dispatched_lora_mapping = gathered_extras.pop()
                 assert lora_ctx is not None
@@ -253,6 +268,8 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
                 a1q_scale = a1q_scale_orig
 
         topk_ids = _localize_shared_expert_ids(topk_ids)
+        if pruner is not None:
+            topk_ids, topk_weights = pruner.apply(topk_ids, topk_weights)
         return a1q, a1q_scale, None, topk_ids, topk_weights
 
     def finalize(

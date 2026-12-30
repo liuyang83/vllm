@@ -231,6 +231,9 @@ steps:
   device: h200_18gb
   source_file_dependencies:
   - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_sm90_moe.py
+  - vllm/model_executor/layers/fused_moe/spec_pruning.py
+  - vllm/model_executor/layers/fused_moe/prepare_finalize/naive_dp_ep.py
+  - vllm/v1/worker/spec_pruning_worker.py
   - vllm/model_executor/layers/fused_moe/oracle/unquantized.py
   - vllm/model_executor/layers/quantization/utils/flashinfer_utils.py
   - tests/kernels/moe/test_flashinfer_cutedsl_sm90_moe.py

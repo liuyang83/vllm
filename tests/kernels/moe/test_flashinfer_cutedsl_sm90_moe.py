@@ -31,6 +31,10 @@ from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
     make_unquantized_moe_kernel,
 )
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
+from vllm.model_executor.layers.fused_moe.spec_pruning import (
+    PruningPolicy,
+    prune_routes,
+)
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer_cutedsl_moe_bf16
 from vllm.utils.torch_utils import set_random_seed
@@ -269,6 +273,52 @@ def test_flashinfer_cutedsl_sm90_moe_expert_parallel(dtype: torch.dtype):
         full_config, quant_config, a, w13, w2, topk_weights, topk_ids
     )
     torch.testing.assert_close(total, reference, atol=3e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("rows", [65, 768, 1023, 1024, 1025, 2048])
+@torch.inference_mode()
+def test_spec_pruning_flashinfer_layout(rows):
+    """Check both sides of the post-top-k pipeline switch, including ties."""
+    from flashinfer.fused_moe.cute_dsl.moe_utils import moe_sort
+
+    policy = PruningPolicy(usage=[1, 0.9, 0.7, 0.3], mode="prune")
+    ids = torch.arange(32, 40, dtype=torch.int32, device="cpu").repeat(rows, 1)
+    weights = torch.tensor([1, 1] + [5] * 6, device="cpu").repeat(rows, 1) / 32
+    usage = torch.tensor([-1, -1, 0.7, 0.3], device="cpu").repeat(rows // 4 + 1)[:rows]
+    cpu_stats = torch.zeros(3, dtype=torch.long, device="cpu")
+    ref_ids, ref_weights = prune_routes(ids, weights, usage, 2, policy, cpu_stats)
+    gpu_stats = torch.zeros_like(cpu_stats, device="cuda")
+    masked, scales = prune_routes(
+        ids.cuda(), weights.cuda(), usage.cuda(), 2, policy, gpu_stats
+    )
+    assert torch.equal(masked.cpu(), ref_ids)
+    assert torch.equal(scales.cpu(), ref_weights)
+    assert torch.equal(gpu_stats.cpu(), cpu_stats)
+    _, _, mapping, _, padded, tiles = moe_sort(
+        masked,
+        scales,
+        128,
+        8,
+        local_expert_offset=32,
+        num_local_experts=16,
+        tile_tokens_dim=64,
+    )
+    assert torch.equal(mapping.reshape_as(masked) < 0, masked < 0)
+    if rows == 65:
+        # The two lightest experts each drop from two tiles to one.
+        assert tiles.item() == 14 and padded.item() == 14 * 64
+        config = _make_moe_config(
+            128, 8, 512, 128, ep_size=8, ep_rank=2, num_local_experts=16
+        )
+        quant = FusedMoEQuantConfig.make()
+        a, w13, w2, _, _ = _random_moe_inputs(rows, 128, 512, 16, 8, MoEActivation.SILU)
+        _, expert_map, _ = determine_expert_map(8, 2, 128)
+        assert expert_map is not None
+        out = _run_kernel(config, quant, a, w13, w2, scales, masked, expert_map.cuda())
+        reference = _reference(
+            config, quant, a, w13, w2, ref_weights.cuda(), ids.cuda() - 32
+        )
+        torch.testing.assert_close(out, reference, atol=2e-2, rtol=2e-2)
 
 
 @torch.inference_mode()
